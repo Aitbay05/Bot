@@ -126,7 +126,7 @@ async def init_db() -> None:
 
 
 class DuplicateOrderError(Exception):
-    """Raised if an order number already exists in the accepted-order history."""
+    """Raised if an order number already exists in the active-order history."""
 
 
 # ---------------------------------------------------------------------------
@@ -134,30 +134,70 @@ class DuplicateOrderError(Exception):
 # ---------------------------------------------------------------------------
 
 async def order_exists(order_number: str) -> bool:
-    """Return True if an order number exists, including a previously cancelled one."""
+    """Return True only when this order currently has an active registration.
+
+    Cancelled rows remain in SQLite for audit history, but they must not block
+    the same order from being registered again after it was returned.
+    """
     async with aiosqlite.connect(DATABASE_PATH) as db:
         cursor = await db.execute(
-            "SELECT 1 FROM orders WHERE order_number = ? LIMIT 1", (order_number,)
+            """SELECT 1 FROM orders
+               WHERE order_number = ? AND status = 'active'
+               LIMIT 1""",
+            (order_number,),
         )
         return await cursor.fetchone() is not None
 
 
 async def save_order(order_number: str, employee_name: str, timestamp: str) -> str:
-    """Save an accepted order and return its stable record_id."""
-    record_id = uuid.uuid4().hex
+    """Register an order, or reactivate its cancelled row without losing history.
+
+    The transaction prevents two simultaneous submissions from both accepting
+    the same order. A reactivated row keeps its stable record_id.
+    """
     async with aiosqlite.connect(DATABASE_PATH) as db:
-        try:
+        await db.execute("BEGIN IMMEDIATE")
+        cursor = await db.execute(
+            "SELECT record_id, status FROM orders WHERE order_number = ?",
+            (order_number,),
+        )
+        existing = await cursor.fetchone()
+
+        if existing is not None:
+            record_id, status = existing
+            if status == "active":
+                await db.rollback()
+                logger.warning("Белсенді заказ қайталап тіркелмек болды: %s", order_number)
+                raise DuplicateOrderError(order_number)
+
+            if not record_id:
+                record_id = uuid.uuid5(
+                    uuid.NAMESPACE_URL, f"help-counter-order:{order_number}"
+                ).hex
+
+            await db.execute(
+                """UPDATE orders
+                   SET record_id = ?, employee_name = ?, created_at = ?,
+                       status = 'active', cancelled_at = NULL,
+                       cancellation_reason = NULL
+                   WHERE order_number = ? AND status != 'active'""",
+                (record_id, employee_name, timestamp, order_number),
+            )
+        else:
+            record_id = uuid.uuid4().hex
             await db.execute(
                 """INSERT INTO orders
                    (order_number, record_id, employee_name, created_at, status)
                    VALUES (?, ?, ?, ?, 'active')""",
                 (order_number, record_id, employee_name, timestamp),
             )
-            await db.commit()
-        except aiosqlite.IntegrityError as exc:
-            logger.warning("Заказ №%s қайталанып сақталмақ болды: %s", order_number, exc)
-            raise DuplicateOrderError(order_number) from exc
-    logger.info("Заказ сақталды: %s (%s), record_id=%s", order_number, employee_name, record_id)
+
+        await db.commit()
+
+    logger.info(
+        "Заказ тіркелді/қайта белсендірілді: %s (%s), record_id=%s",
+        order_number, employee_name, record_id,
+    )
     return record_id
 
 
@@ -372,7 +412,7 @@ async def get_all_orders() -> List[Dict[str, Any]]:
 
 # ---------------------------------------------------------------------------
 # Pending orders
-# ---------------------------------------------------------------------------
+# --------------------------------------------------------------------------------------
 
 async def pending_order_exists(order_number: str) -> bool:
     async with aiosqlite.connect(DATABASE_PATH) as db:
@@ -401,7 +441,15 @@ async def save_pending_order(
                    package_count = excluded.package_count,
                    status = 'pending',
                    created_at = excluded.created_at
-               WHERE pending_orders.status = 'rejected'""",
+               WHERE pending_orders.status = 'rejected'
+                  OR (
+                      pending_orders.status = 'accepted'
+                      AND EXISTS (
+                          SELECT 1 FROM orders
+                          WHERE orders.order_number = pending_orders.order_number
+                            AND orders.status = 'cancelled'
+                      )
+                  )""",
             (order_number, employee_name, employee_chat_id, package_count, timestamp),
         )
         await db.commit()
