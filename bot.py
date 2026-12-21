@@ -25,6 +25,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import tempfile
@@ -52,6 +53,55 @@ from database import DuplicateOrderError
 from utils import clean_employee_name, format_timestamp
 
 logger = logging.getLogger(__name__)
+
+# Google Sheets-тегі қолмен өзгерістерді тексеру аралығы.
+# Қажет болса сервердің .env файлына SHEET_SYNC_INTERVAL_SECONDS=60 деп орнатуға болады.
+SHEET_SYNC_INTERVAL_SECONDS = max(
+    30, int(os.getenv("SHEET_SYNC_INTERVAL_SECONDS", "60"))
+)
+_SHEET_SYNC_TASK_KEY = "help_counter_sheet_sync_task"
+
+
+async def _sync_sheet_once(application: Application) -> None:
+    """Google Sheets санын SQLite-пен салыстырып, өзгерістерді админге хабарлау."""
+    try:
+        adjustments = await google_sheet.sync_sheet_changes()
+        for item in adjustments:
+            cancelled = item.get("cancelled_orders") or []
+            order_numbers = [str(order.get("order_number", "")) for order in cancelled]
+            order_numbers = [number for number in order_numbers if number]
+            if not order_numbers:
+                continue
+
+            message = (
+                "↩️ Google Sheets арқылы заказдар қайтарылды\\n\\n"
+                f"Қызметкер: {item.get('name', 'Белгісіз')}\\n"
+                f"Қайтарылған заказ саны: {len(order_numbers)}\\n"
+                f"Заказ №: {', '.join(order_numbers)}\\n\\n"
+                "SQLite базасында жазбалар өшірілген жоқ, status='cancelled' болып белгіленді."
+            )
+            await monitoring.notify_admins(application.bot, message)
+    except Exception:
+        # Google API/желідегі уақытша ақау боттың Telegram update өңдеуін тоқтатпауы керек.
+        logger.exception("Google Sheets -> SQLite синхрондау қатесі")
+
+
+async def _sheet_sync_loop(application: Application) -> None:
+    """Google Sheets-тегі өзгерістерді фондық режимде мерзімді тексеру."""
+    while True:
+        await asyncio.sleep(SHEET_SYNC_INTERVAL_SECONDS)
+        await _sync_sheet_once(application)
+
+
+async def _post_shutdown(application: Application) -> None:
+    """Бот тоқтағанда фондық синхрондау тапсырмасын қауіпсіз аяқтау."""
+    task = application.bot_data.get(_SHEET_SYNC_TASK_KEY)
+    if task is not None and not task.done():
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
 
 # --- Простая защита от спама /admin со стороны неавторизованных чатов ---
 # Не персистентная (сбрасывается при рестарте бота), но останавливает
@@ -761,12 +811,32 @@ async def _post_init(application: Application) -> None:
     Application толық дайын болғаннан кейін (bot instance жарамды).
     """
     await database.init_db()
+
+    # Алғашқы синхрондау baseline орнатады: бұрыннан бар Sheet санын
+    # автоматты түрде "жаңа заказ" деп санамайды.
+    await _sync_sheet_once(application)
+
+    # Қолмен өзгертілген сандарды фондық режимде тұрақты тексеру.
+    old_task = application.bot_data.get(_SHEET_SYNC_TASK_KEY)
+    if old_task is not None and not old_task.done():
+        old_task.cancel()
+    application.bot_data[_SHEET_SYNC_TASK_KEY] = asyncio.create_task(
+        _sheet_sync_loop(application),
+        name="google-sheets-sync",
+    )
+
     await monitoring.send_startup_notification(application.bot)
 
 
 def build_application() -> Application:
     """Создаёт объект Telegram Application и регистрирует все обработчики."""
-    application = ApplicationBuilder().token(BOT_TOKEN).post_init(_post_init).build()
+    application = (
+        ApplicationBuilder()
+        .token(BOT_TOKEN)
+        .post_init(_post_init)
+        .post_shutdown(_post_shutdown)
+        .build()
+    )
 
     application.add_handler(CommandHandler("start", start_command))
     application.add_handler(CommandHandler("help", help_command))
