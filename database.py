@@ -1,13 +1,16 @@
+"""SQLite storage for Help Counter Bot.
+
+Migration is additive: the existing orders/pending_orders/dispatchers data is kept.
+A manual decrease in Google Sheets cancels the newest active order rows instead
+of physically deleting them. Historical counts which do not have matching rows
+are preserved as a per-employee baseline.
 """
-SQLite арқылы:
-1) заказ нөмірлерінің қайталанбауын тексеру,
-2) 5 пакеттен аз тапсырыстарды диспетчер қабылдағанға дейін
-   "күтуде" статусында сақтау,
-3) диспетчер ретінде тіркелген чат id-лерін сақтау
-үшін қолданылатын модуль.
-"""
+from __future__ import annotations
+
+import json
 import logging
-from typing import List, Optional
+import uuid
+from typing import Any, Dict, List, Optional
 
 import aiosqlite
 
@@ -41,88 +44,343 @@ CREATE TABLE IF NOT EXISTS dispatchers (
 );
 """
 
-# Индекстер: pending_orders бойынша status арқылы жиі сүзу орындалады
-# (/pending командасы, dispatcher_decision_callback), сондықтан индекс
-# қажет — кестеде жазба саны көбейген сайын сұраныс жылдамдығы
-# нашарламауы үшін.
-_CREATE_PENDING_STATUS_INDEX_SQL = """
-CREATE INDEX IF NOT EXISTS idx_pending_orders_status ON pending_orders(status);
+_CREATE_SHEET_STATE_SQL = """
+CREATE TABLE IF NOT EXISTS employee_sheet_state (
+    employee_key TEXT PRIMARY KEY,
+    employee_name TEXT NOT NULL,
+    baseline_count INTEGER NOT NULL DEFAULT 0,
+    last_sheet_count INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+);
+"""
+
+_CREATE_ADJUSTMENTS_SQL = """
+CREATE TABLE IF NOT EXISTS order_adjustments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    employee_name TEXT NOT NULL,
+    previous_count INTEGER NOT NULL,
+    requested_count INTEGER NOT NULL,
+    cancelled_order_numbers TEXT NOT NULL DEFAULT '[]',
+    baseline_delta INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
 """
 
 
+def _employee_key(name: str) -> str:
+    return " ".join((name or "").split()).casefold()
+
+
+async def _table_columns(db: aiosqlite.Connection, table: str) -> set[str]:
+    cursor = await db.execute(f"PRAGMA table_info({table})")
+    return {row[1] for row in await cursor.fetchall()}
+
+
 async def init_db() -> None:
-    """Дерекқорды және кестелерді (жоқ болса) жасайды. Бот іске қосылғанда бір рет шақырылады."""
+    """Create tables and safely add columns to an existing installation."""
     async with aiosqlite.connect(DATABASE_PATH) as db:
-        # WAL режимі: бір мезгілде оқу және жазу операцияларының
-        # "database is locked" қатесін азайтады (concurrent access).
         await db.execute("PRAGMA journal_mode=WAL;")
         await db.execute("PRAGMA foreign_keys=ON;")
         await db.execute(_CREATE_ORDERS_TABLE_SQL)
         await db.execute(_CREATE_PENDING_TABLE_SQL)
         await db.execute(_CREATE_DISPATCHERS_TABLE_SQL)
-        await db.execute(_CREATE_PENDING_STATUS_INDEX_SQL)
+
+        order_columns = await _table_columns(db, "orders")
+        migrations = (
+            ("record_id", "ALTER TABLE orders ADD COLUMN record_id TEXT"),
+            ("status", "ALTER TABLE orders ADD COLUMN status TEXT NOT NULL DEFAULT 'active'"),
+            ("cancelled_at", "ALTER TABLE orders ADD COLUMN cancelled_at TEXT"),
+            ("cancellation_reason", "ALTER TABLE orders ADD COLUMN cancellation_reason TEXT"),
+        )
+        for column, sql in migrations:
+            if column not in order_columns:
+                await db.execute(sql)
+
+        # Stable IDs for rows created by the previous bot version.
+        cursor = await db.execute(
+            "SELECT order_number FROM orders WHERE record_id IS NULL OR record_id = ''"
+        )
+        for (order_number,) in await cursor.fetchall():
+            record_id = uuid.uuid5(uuid.NAMESPACE_URL, f"help-counter-order:{order_number}").hex
+            await db.execute(
+                "UPDATE orders SET record_id = ? WHERE order_number = ?",
+                (record_id, order_number),
+            )
+
+        await db.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_record_id ON orders(record_id)"
+        )
+        await db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_orders_employee_status ON orders(employee_name, status)"
+        )
+        await db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_orders_created_at ON orders(created_at)"
+        )
+        await db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_pending_orders_status ON pending_orders(status)"
+        )
+        await db.execute(_CREATE_SHEET_STATE_SQL)
+        await db.execute(_CREATE_ADJUSTMENTS_SQL)
         await db.commit()
-    logger.info("SQLite дерекқоры дайын: %s", DATABASE_PATH)
+    logger.info("SQLite дерекқоры дайын және миграцияланды: %s", DATABASE_PATH)
 
 
 class DuplicateOrderError(Exception):
-    """Заказ нөмірі race condition салдарынан қайталанып сақталмақ болғанда көтеріледі.
-
-    order_number PRIMARY KEY болғандықтан, екі сұраныс бір мезгілде
-    бірдей заказды сақтауға тырысса, екіншісі IntegrityError алады.
-    Бұл жағдайды bot.py деңгейінде "заказ бұрын тіркелген" деп
-    түсіндіру үшін арнайы exception түріне түрлендіреміз.
-    """
+    """Raised if an order number already exists in the accepted-order history."""
 
 
-# --- Тіркелген (қабылданған) заказдар ---
+# ---------------------------------------------------------------------------
+# Accepted orders and audit history
+# ---------------------------------------------------------------------------
 
 async def order_exists(order_number: str) -> bool:
-    """Заказ нөмірі бұрын тіркелген бе, соны тексереді."""
+    """Return True if an order number exists, including a previously cancelled one."""
     async with aiosqlite.connect(DATABASE_PATH) as db:
         cursor = await db.execute(
             "SELECT 1 FROM orders WHERE order_number = ? LIMIT 1", (order_number,)
         )
-        row = await cursor.fetchone()
-        return row is not None
+        return await cursor.fetchone() is not None
 
 
-async def save_order(order_number: str, employee_name: str, timestamp: str) -> None:
-    """Жаңа заказды дерекқорға сақтайды (дубликатты болдырмау үшін).
-
-    Ескерту: order_exists() тексеруі мен save_order() арасында race
-    condition теориялық түрде мүмкін (екі сұраныс бір мезгілде OCR-ды
-    аяқтап, екеуі де "заказ жоқ" деп тапса). Сондықтан бұл жерде де
-    PRIMARY KEY constraint-ке сүйенеміз және IntegrityError-ды арнайы
-    DuplicateOrderError етіп көтереміз — bot.py осыны "заказ бұрын
-    тіркелген" деп өңдей алады, орнына жалпы "сервер қатесі" демейді.
-    """
+async def save_order(order_number: str, employee_name: str, timestamp: str) -> str:
+    """Save an accepted order and return its stable record_id."""
+    record_id = uuid.uuid4().hex
     async with aiosqlite.connect(DATABASE_PATH) as db:
         try:
             await db.execute(
-                "INSERT INTO orders (order_number, employee_name, created_at) VALUES (?, ?, ?)",
-                (order_number, employee_name, timestamp),
+                """INSERT INTO orders
+                   (order_number, record_id, employee_name, created_at, status)
+                   VALUES (?, ?, ?, ?, 'active')""",
+                (order_number, record_id, employee_name, timestamp),
             )
             await db.commit()
         except aiosqlite.IntegrityError as exc:
-            logger.warning(
-                "Race condition: заказ №%s қайта сақталмақ болды (%s)", order_number, exc
-            )
+            logger.warning("Заказ №%s қайталанып сақталмақ болды: %s", order_number, exc)
             raise DuplicateOrderError(order_number) from exc
-    logger.info("Заказ сақталды: %s (%s)", order_number, employee_name)
+    logger.info("Заказ сақталды: %s (%s), record_id=%s", order_number, employee_name, record_id)
+    return record_id
 
 
-# --- Диспетчер қабылдауын күтетін (pending) заказдар ---
+async def get_active_order_count(employee_name: str) -> int:
+    key = _employee_key(employee_name)
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        cursor = await db.execute(
+            "SELECT employee_name, status FROM orders WHERE status = 'active'"
+        )
+        rows = await cursor.fetchall()
+    return sum(1 for row in rows if _employee_key(row["employee_name"]) == key)
+
+
+async def get_employee_display_count(employee_name: str) -> Optional[int]:
+    """Return baseline + active DB orders; None means sheet state is not initialized yet."""
+    key = _employee_key(employee_name)
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        cursor = await db.execute(
+            "SELECT baseline_count FROM employee_sheet_state WHERE employee_key = ?",
+            (key,),
+        )
+        state = await cursor.fetchone()
+        if state is None:
+            return None
+        db.row_factory = aiosqlite.Row
+        cursor = await db.execute("SELECT employee_name FROM orders WHERE status = 'active'")
+        rows = await cursor.fetchall()
+    active_count = sum(1 for row in rows if _employee_key(row["employee_name"]) == key)
+    return int(state[0]) + active_count
+
+
+async def mark_employee_sheet_count_synced(
+    employee_name: str, sheet_count: int, timestamp: str
+) -> None:
+    """Record a successful bot-to-Sheets write without changing the legacy baseline."""
+    key = _employee_key(employee_name)
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        cursor = await db.execute(
+            "SELECT baseline_count FROM employee_sheet_state WHERE employee_key = ?", (key,)
+        )
+        state = await cursor.fetchone()
+        if state is None:
+            db.row_factory = aiosqlite.Row
+            cursor = await db.execute("SELECT employee_name FROM orders WHERE status = 'active'")
+            rows = await cursor.fetchall()
+            active_count = sum(
+                1 for row in rows if _employee_key(row["employee_name"]) == key
+            )
+            baseline = max(0, int(sheet_count) - active_count)
+            await db.execute(
+                """INSERT INTO employee_sheet_state
+                   (employee_key, employee_name, baseline_count, last_sheet_count, updated_at)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (key, employee_name, baseline, int(sheet_count), timestamp),
+            )
+        else:
+            await db.execute(
+                """UPDATE employee_sheet_state
+                   SET employee_name = ?, last_sheet_count = ?, updated_at = ?
+                   WHERE employee_key = ?""",
+                (employee_name, int(sheet_count), timestamp, key),
+            )
+        await db.commit()
+
+
+async def apply_sheet_count_change(
+    employee_name: str, sheet_count: int, timestamp: str
+) -> Dict[str, Any]:
+    """Apply an edited Sheets count to the DB and cancel newest active orders.
+
+    The first read establishes a legacy baseline so a pre-existing sheet count
+    is not mistakenly treated as a new order or deleted history. Later decreases
+    cancel newest active DB rows first. If the decrease exceeds available order
+    rows, the remaining difference is deducted from the legacy baseline.
+    Manual increases are kept as baseline adjustments, not fake order records.
+    """
+    if isinstance(sheet_count, bool) or not isinstance(sheet_count, int) or sheet_count < 0:
+        raise ValueError("Количество помощи должно быть целым числом не меньше 0")
+
+    key = _employee_key(employee_name)
+    cancelled: List[Dict[str, Any]] = []
+    manual_change = False
+    previous_count = sheet_count
+    baseline_delta = 0
+
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        await db.execute("BEGIN IMMEDIATE")
+        cursor = await db.execute(
+            "SELECT * FROM employee_sheet_state WHERE employee_key = ?", (key,)
+        )
+        state = await cursor.fetchone()
+
+        cursor = await db.execute(
+            "SELECT rowid AS _rowid, * FROM orders WHERE status = 'active'"
+        )
+        all_active = await cursor.fetchall()
+        employee_active = [
+            dict(row) for row in all_active
+            if _employee_key(row["employee_name"]) == key
+        ]
+
+        if state is None:
+            baseline = max(0, sheet_count - len(employee_active))
+            await db.execute(
+                """INSERT INTO employee_sheet_state
+                   (employee_key, employee_name, baseline_count, last_sheet_count, updated_at)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (key, employee_name, baseline, sheet_count, timestamp),
+            )
+            expected_count = baseline + len(employee_active)
+            await db.commit()
+            return {
+                "name": employee_name,
+                "count": expected_count,
+                "cancelled_orders": [],
+                "initialized": True,
+                "changed": False,
+            }
+
+        previous_count = int(state["last_sheet_count"])
+        baseline = int(state["baseline_count"])
+        if sheet_count != previous_count:
+            manual_change = True
+            if sheet_count < previous_count:
+                decrease = previous_count - sheet_count
+                # Latest accepted orders are cancelled first.
+                employee_active.sort(
+                    key=lambda row: (row.get("created_at") or "", row.get("_rowid") or 0),
+                    reverse=True,
+                )
+                to_cancel = employee_active[:decrease]
+                for order in to_cancel:
+                    await db.execute(
+                        """UPDATE orders
+                           SET status = 'cancelled', cancelled_at = ?,
+                               cancellation_reason = 'Google Sheets count decreased'
+                           WHERE order_number = ? AND status = 'active'""",
+                        (timestamp, order["order_number"]),
+                    )
+                    cancelled.append(order)
+                remaining = decrease - len(to_cancel)
+                baseline_delta = -min(baseline, remaining)
+                baseline += baseline_delta
+            else:
+                # An increase cannot safely invent order numbers; keep it as an
+                # explicit historical/manual baseline adjustment instead.
+                baseline_delta = sheet_count - previous_count
+                baseline += baseline_delta
+
+        active_after = len(employee_active) - len(cancelled)
+        expected_count = max(0, baseline + active_after)
+        await db.execute(
+            """UPDATE employee_sheet_state
+               SET employee_name = ?, baseline_count = ?, last_sheet_count = ?, updated_at = ?
+               WHERE employee_key = ?""",
+            (employee_name, baseline, expected_count, timestamp, key),
+        )
+
+        if manual_change:
+            await db.execute(
+                """INSERT INTO order_adjustments
+                   (employee_name, previous_count, requested_count,
+                    cancelled_order_numbers, baseline_delta, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (
+                    employee_name,
+                    previous_count,
+                    sheet_count,
+                    json.dumps([row["order_number"] for row in cancelled], ensure_ascii=False),
+                    baseline_delta,
+                    timestamp,
+                ),
+            )
+
+        await db.commit()
+
+    if cancelled:
+        logger.warning(
+            "Google Sheets арқылы %s қызметкерінің %s соңғы заказы қайтарылды: %s",
+            employee_name,
+            len(cancelled),
+            ", ".join(row["order_number"] for row in cancelled),
+        )
+    elif manual_change:
+        logger.info(
+            "Google Sheets қолмен өзгертілді: %s, %s -> %s (baseline delta=%s)",
+            employee_name, previous_count, sheet_count, baseline_delta,
+        )
+
+    return {
+        "name": employee_name,
+        "count": expected_count,
+        "cancelled_orders": cancelled,
+        "initialized": False,
+        "changed": manual_change,
+    }
+
+
+async def get_all_orders() -> List[Dict[str, Any]]:
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        cursor = await db.execute(
+            """SELECT record_id, order_number, employee_name, created_at,
+                      status, cancelled_at, cancellation_reason
+               FROM orders ORDER BY created_at, rowid"""
+        )
+        return [dict(row) for row in await cursor.fetchall()]
+
+
+# ---------------------------------------------------------------------------
+# Pending orders
+# ---------------------------------------------------------------------------
 
 async def pending_order_exists(order_number: str) -> bool:
-    """Заказ нөмірі "күтуде" статусында бұрын жіберілген бе, соны тексереді."""
     async with aiosqlite.connect(DATABASE_PATH) as db:
         cursor = await db.execute(
             "SELECT 1 FROM pending_orders WHERE order_number = ? AND status = 'pending' LIMIT 1",
             (order_number,),
         )
-        row = await cursor.fetchone()
-        return row is not None
+        return await cursor.fetchone() is not None
 
 
 async def save_pending_order(
@@ -132,89 +390,48 @@ async def save_pending_order(
     package_count: Optional[int],
     timestamp: str,
 ) -> None:
-    """5 пакеттен аз тапсырысты "күтуде" статусымен сақтайды.
-
-    ТҮЗЕТІЛДІ (CRITICAL BUG): order_number — pending_orders кестесінде
-    PRIMARY KEY, ал диспетчер заказды ҚАЙТАРҒАНДА (reject) жол кестеден
-    ӨШІРІЛМЕЙДІ, тек status='rejected' болып қалады. Бұрын осы жағдайда
-    қызметкер сол заказды түзетіп қайта жіберсе, қарапайым INSERT
-    PRIMARY KEY қақтығысынан әрдайым сәтсіз аяқталатын да, "заказ бұрын
-    тіркелген" деген қате хабар беретін — яғни ЕШҚАШАН қайта жіберуге
-    болмайтын. Енді "INSERT ... ON CONFLICT ... DO UPDATE ... WHERE
-    status='rejected'" (атомарлы UPSERT) қолданылады: егер ескі жазба
-    'rejected' болса, ол жаңа деректермен (аты, chat_id, пакет саны,
-    уақыт) қайта 'pending' етіп ашылады. Ал егер ескі жазба әлі де
-    'pending' болса (нағыз қатар келген дубликат) немесе 'accepted'
-    болса, UPDATE орындалмайды (WHERE шарты өтпейді) — бұл жағдайда
-    cursor.rowcount == 0 болады да, бұрынғыдай DuplicateOrderError
-    көтеріледі.
-    """
     async with aiosqlite.connect(DATABASE_PATH) as db:
         cursor = await db.execute(
-            """
-            INSERT INTO pending_orders
-                (order_number, employee_name, employee_chat_id, package_count, status, created_at)
-            VALUES (?, ?, ?, ?, 'pending', ?)
-            ON CONFLICT(order_number) DO UPDATE SET
-                employee_name = excluded.employee_name,
-                employee_chat_id = excluded.employee_chat_id,
-                package_count = excluded.package_count,
-                status = 'pending',
-                created_at = excluded.created_at
-            WHERE pending_orders.status = 'rejected'
-            """,
+            """INSERT INTO pending_orders
+               (order_number, employee_name, employee_chat_id, package_count, status, created_at)
+               VALUES (?, ?, ?, ?, 'pending', ?)
+               ON CONFLICT(order_number) DO UPDATE SET
+                   employee_name = excluded.employee_name,
+                   employee_chat_id = excluded.employee_chat_id,
+                   package_count = excluded.package_count,
+                   status = 'pending',
+                   created_at = excluded.created_at
+               WHERE pending_orders.status = 'rejected'""",
             (order_number, employee_name, employee_chat_id, package_count, timestamp),
         )
         await db.commit()
         if cursor.rowcount == 0:
-            logger.warning(
-                "Pending заказ №%s қайта сақталмақ болды, бірақ ескі жазба "
-                "'pending'/'accepted' статусында тұр — дубликат деп саналды",
-                order_number,
-            )
             raise DuplicateOrderError(order_number)
-    logger.info(
-        "Тапсырыс диспетчер қабылдауын күтуде: %s (%s, пакет саны: %s)",
-        order_number, employee_name, package_count,
-    )
+    logger.info("Тапсырыс диспетчерді күтуде: %s (%s)", order_number, employee_name)
 
 
 async def get_pending_order(order_number: str) -> Optional[dict]:
-    """Күтудегі заказ туралы деректерді қайтарады (табылмаса None)."""
     async with aiosqlite.connect(DATABASE_PATH) as db:
         db.row_factory = aiosqlite.Row
         cursor = await db.execute(
-            "SELECT * FROM pending_orders WHERE order_number = ? LIMIT 1",
-            (order_number,),
+            "SELECT * FROM pending_orders WHERE order_number = ? LIMIT 1", (order_number,)
         )
         row = await cursor.fetchone()
         return dict(row) if row else None
 
 
 async def get_all_pending_orders() -> List[dict]:
-    """Статусы 'pending' болатын барлық тапсырыстарды (ескіден жаңаға қарай) қайтарады.
-
-    Диспетчер /admin арқылы кешірек тіркелсе де, бұрын келіп үлгерген
-    тапсырыстарды /pending командасы арқылы көре алуы үшін қажет.
-    """
     async with aiosqlite.connect(DATABASE_PATH) as db:
         db.row_factory = aiosqlite.Row
         cursor = await db.execute(
             "SELECT * FROM pending_orders WHERE status = 'pending' ORDER BY created_at"
         )
-        rows = await cursor.fetchall()
-        return [dict(row) for row in rows]
+        return [dict(row) for row in await cursor.fetchall()]
 
 
 async def update_pending_order_status(order_number: str, status: str) -> bool:
-    """Күтудегі заказдың статусын өзгертеді ('accepted' немесе 'rejected').
-
-    Атомарлылықты қамтамасыз ету үшін тек статус әлі 'pending' болған
-    жағдайда ғана жаңартады (WHERE status = 'pending') — осылайша екі
-    диспетчер бір батырманы (Принять/Вернуть) қатар бассы да, тек
-    біреуі ғана нақты өзгеріс жасайды. Нәтиже — өзгеріс шынымен
-    орындалды ма, соны білдіретін bool.
-    """
+    if status not in {"accepted", "rejected"}:
+        raise ValueError("Pending order status must be 'accepted' or 'rejected'")
     async with aiosqlite.connect(DATABASE_PATH) as db:
         cursor = await db.execute(
             "UPDATE pending_orders SET status = ? WHERE order_number = ? AND status = 'pending'",
@@ -224,57 +441,39 @@ async def update_pending_order_status(order_number: str, status: str) -> bool:
         updated = cursor.rowcount > 0
     if updated:
         logger.info("Тапсырыс статусы жаңартылды: %s -> %s", order_number, status)
-    else:
-        logger.info(
-            "Тапсырыс статусы жаңартылмады (басқа диспетчер бұрын өңдеген болуы мүмкін): %s",
-            order_number,
-        )
     return updated
 
 
-# --- Диспетчерлер ---
+# ---------------------------------------------------------------------------
+# Dispatchers
+# ---------------------------------------------------------------------------
 
 async def add_dispatcher(chat_id: int, timestamp: str) -> None:
-    """Чатты диспетчер ретінде тіркейді (бұрын тіркелген болса — қайта жазады)."""
     async with aiosqlite.connect(DATABASE_PATH) as db:
         await db.execute(
             "INSERT OR REPLACE INTO dispatchers (chat_id, added_at) VALUES (?, ?)",
             (chat_id, timestamp),
         )
         await db.commit()
-    logger.info("Жаңа диспетчер чаты тіркелді: %s", chat_id)
+    logger.info("Диспетчер қосылды: %s", chat_id)
 
 
 async def get_dispatcher_chat_ids() -> List[int]:
-    """Барлық тіркелген диспетчер чаттарының id тізімін қайтарады."""
     async with aiosqlite.connect(DATABASE_PATH) as db:
         cursor = await db.execute("SELECT chat_id FROM dispatchers")
-        rows = await cursor.fetchall()
-        return [row[0] for row in rows]
+        return [row[0] for row in await cursor.fetchall()]
 
 
 async def is_dispatcher(chat_id: int) -> bool:
-    """Берілген chat_id тіркелген диспетчер ме, соны тексереді.
-
-    dispatcher_decision_callback ішінде авторизацияны тексеру үшін
-    қолданылады — бұрын бұл тексеру мүлдем болмаған (кез келген адам
-    Принять/Вернуть батырмасын баса алатын).
-    """
     async with aiosqlite.connect(DATABASE_PATH) as db:
         cursor = await db.execute(
             "SELECT 1 FROM dispatchers WHERE chat_id = ? LIMIT 1", (chat_id,)
         )
-        row = await cursor.fetchone()
-        return row is not None
+        return await cursor.fetchone() is not None
 
 
 async def remove_dispatcher(chat_id: int) -> None:
-    """Чатты диспетчерлер тізімінен шығарады."""
     async with aiosqlite.connect(DATABASE_PATH) as db:
-        await db.execute(
-            "DELETE FROM dispatchers WHERE chat_id = ?",
-            (chat_id,),
-        )
+        await db.execute("DELETE FROM dispatchers WHERE chat_id = ?", (chat_id,))
         await db.commit()
-
-    logger.info("Диспетчер чаты тіркеуден шығарылды: %s", chat_id)
+    logger.info("Диспетчер өшірілді: %s", chat_id)
