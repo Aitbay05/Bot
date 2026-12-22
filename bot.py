@@ -74,11 +74,11 @@ async def _sync_sheet_once(application: Application) -> None:
                 continue
 
             message = (
-                "↩️ Google Sheets арқылы заказдар қайтарылды\\n\\n"
-                f"Қызметкер: {item.get('name', 'Белгісіз')}\\n"
-                f"Қайтарылған заказ саны: {len(order_numbers)}\\n"
-                f"Заказ №: {', '.join(order_numbers)}\\n\\n"
-                "SQLite базасында жазбалар өшірілген жоқ, status='cancelled' болып белгіленді."
+                "↩️ Google Sheets арқылы заказдар қайтарылды\n\n"
+                f"Қызметкер: {item.get('name', 'Белгісіз')}\n"
+                f"Қайтарылған заказ саны: {len(order_numbers)}\n"
+                f"Заказ №: {', '.join(order_numbers)}\n\n"
+                "Бұл заказдар SQLite базасынан өшірілді."
             )
             await monitoring.notify_admins(application.bot, message)
     except Exception:
@@ -533,6 +533,7 @@ async def handle_screenshot(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     # order_number, поэтому если он выполнен первым, любой повтор для того
     # же заказа гарантированно отклоняется ДО того, как Sheets будет
     # тронута повторно.
+    await _sync_sheet_once(context.application)
     try:
         await database.save_order(order_number, employee_name, format_timestamp())
     except DuplicateOrderError:
@@ -707,6 +708,7 @@ async def dispatcher_decision_callback(update: Update, context: ContextTypes.DEF
         # обновится первой, а последующая запись в БД упадёт, заказ не
         # будет считаться "существующим" при повторной обработке — и
         # счётчик в Sheets можно будет увеличить повторно.
+        await _sync_sheet_once(context.application)
         try:
             await database.save_order(order_number, employee_name, format_timestamp())
         except DuplicateOrderError:
@@ -714,8 +716,11 @@ async def dispatcher_decision_callback(update: Update, context: ContextTypes.DEF
             return
         except Exception:
             logger.exception("Ошибка при сохранении заказа в базу данных")
+            # Заказ сақталмады: "pending" күйіне қайтарып, батырмаларды қалдырамыз.
+            await database.restore_pending_order(order_number)
             await query.edit_message_text(
-                "⚠️ Ошибка сервера при сохранении заказа. Попробуйте нажать «Принять» ещё раз."
+                "⚠️ Ошибка сервера при сохранении заказа. Попробуйте нажать «Принять» ещё раз.",
+                reply_markup=query.message.reply_markup,
             )
             return
 

@@ -3,10 +3,14 @@
 
 Запуск: python main.py
 """
-import fcntl
 import logging
 import os
 import sys
+
+if sys.platform == "win32":
+    import msvcrt
+else:
+    import fcntl
 
 from telegram import Update
 
@@ -32,7 +36,10 @@ def _acquire_single_instance_lock() -> None:
     global _lock_file_handle
     _lock_file_handle = open(_LOCK_FILE_PATH, "w")
     try:
-        fcntl.flock(_lock_file_handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if sys.platform == "win32":
+            msvcrt.locking(_lock_file_handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            fcntl.flock(_lock_file_handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         logger.critical(
             "Бот-тың басқа процесі ЕНДІ ҚАЗІР жұмыс істеп тұр (lock-файл: %s бос емес). "

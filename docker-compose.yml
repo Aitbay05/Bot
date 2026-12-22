@@ -7,7 +7,9 @@ services:
     restart: always
     env_file:
       - .env
+    environment:
+      - DATABASE_PATH=/app/data/orders.db
     volumes:
       - ./credentials.json:/app/credentials.json:ro
-      - ./orders.db:/app/orders.db
+      - ./data:/app/data
       - ./logs:/app/logs

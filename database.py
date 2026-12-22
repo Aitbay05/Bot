@@ -333,13 +333,12 @@ async def apply_sheet_count_change(
                 )
                 to_cancel = employee_active[:decrease]
                 for order in to_cancel:
-                    await db.execute(
-                        """UPDATE orders
-                           SET status = 'cancelled', cancelled_at = ?,
-                               cancellation_reason = 'Google Sheets count decreased'
-                           WHERE order_number = ? AND status = 'active'""",
-                        (timestamp, order["order_number"]),
-                    )
+                    # Заказ базадан толық өшіріледі, сондықтан қайта жіберуге болады.
+                    for table in ("orders", "pending_orders"):
+                        await db.execute(
+                            f"DELETE FROM {table} WHERE order_number = ?",
+                            (order["order_number"],),
+                        )
                     cancelled.append(order)
                 remaining = decrease - len(to_cancel)
                 baseline_delta = -min(baseline, remaining)
@@ -490,6 +489,17 @@ async def update_pending_order_status(order_number: str, status: str) -> bool:
     if updated:
         logger.info("Тапсырыс статусы жаңартылды: %s -> %s", order_number, status)
     return updated
+
+
+async def restore_pending_order(order_number: str) -> None:
+    """Return an accepted order to 'pending' when saving it failed."""
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        await db.execute(
+            "UPDATE pending_orders SET status = 'pending' "
+            "WHERE order_number = ? AND status = 'accepted'",
+            (order_number,),
+        )
+        await db.commit()
 
 
 # ---------------------------------------------------------------------------

@@ -213,7 +213,7 @@ def _get_employees_for_sync_sync() -> List[Dict[str, object]]:
             continue
         raw_count = row[1].strip() if len(row) > 1 else "0"
         try:
-            count: Optional[int] = int(raw_count or "0")
+            count: Optional[int] = int(raw_count)
             if count < 0:
                 raise ValueError("negative count")
         except (ValueError, TypeError):
