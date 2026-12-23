@@ -1,0 +1,10 @@
+.env
+credentials.json
+*.db
+*.log
+__pycache__/
+*.pyc
+data/
+*.db-wal
+*.db-shm
+helpbot.lock
