@@ -1,6 +1,0 @@
-.env
-credentials.json
-*.db
-*.log
-__pycache__/
-*.pyc
