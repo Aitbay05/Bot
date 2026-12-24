@@ -87,7 +87,7 @@ def _format_traceback_excerpt(tb_text: str, max_lines: int = 15) -> str:
     return "…\n" + "\n".join(lines[-max_lines:])
 
 
-async def notify_admins(bot: Bot, text: str) -> None:
+async def notify_admins(bot: Bot, text: str, chat_ids: list[int] | None = None) -> None:
     """ADMIN_CHAT_IDS тізіміндегі барлық админге хабарлама жібереді.
 
     Бір админ ботты бұғаттаған/қолжетімсіз болса, қалғандарына
@@ -101,7 +101,7 @@ async def notify_admins(bot: Bot, text: str) -> None:
         )
         return
 
-    for chat_id in ADMIN_CHAT_IDS:
+    for chat_id in chat_ids or ADMIN_CHAT_IDS:
         try:
             await bot.send_message(chat_id=chat_id, text=text)
         except Exception:

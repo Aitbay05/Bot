@@ -48,7 +48,7 @@ import database
 import ocr
 import google_sheet
 import monitoring
-from config import ADMIN_CHAT_IDS, BOT_TOKEN, MIN_PACKAGES_FOR_AUTO_ACCEPT
+from config import REPORT_CHAT_IDS, ADMIN_CHAT_IDS, BOT_TOKEN, MIN_PACKAGES_FOR_AUTO_ACCEPT
 from database import DuplicateOrderError
 from utils import clean_employee_name, format_timestamp
 
@@ -76,6 +76,7 @@ async def _sync_sheet_once(application: Application) -> None:
                     "⚠️ Google Sheets-те сан азайды, бірақ базадан өшіретін заказ табылмады\n\n"
                     f"Қызметкер: {item.get('name', 'Белгісіз')}\n"
                     f"{item.get('previous_count')} → {item.get('count')}",
+                    REPORT_CHAT_IDS,
                 )
                 continue
 
@@ -86,7 +87,7 @@ async def _sync_sheet_once(application: Application) -> None:
                 f"Заказ №: {', '.join(order_numbers)}\n\n"
                 "Бұл заказдар SQLite базасынан өшірілді."
             )
-            await monitoring.notify_admins(application.bot, message)
+            await monitoring.notify_admins(application.bot, message, REPORT_CHAT_IDS)
     except Exception:
         # Google API/желідегі уақытша ақау боттың Telegram update өңдеуін тоқтатпауы керек.
         logger.exception("Google Sheets -> SQLite синхрондау қатесі")

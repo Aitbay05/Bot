@@ -112,3 +112,11 @@ def validate_config() -> None:
             "ADMIN_CHAT_IDS орнатылмаған — /admin командасы арқылы диспетчер "
             "тіркеу мүмкін болмайды. /myid арқылы chat_id алып, .env-ге қосыңыз."
         )
+
+# Sheets-тен заказ қайтарылғаны туралы хабар алатындар.
+# Бос болса, ADMIN_CHAT_IDS қолданылады.
+REPORT_CHAT_IDS: list[int] = [
+    int(value)
+    for value in os.getenv("REPORT_CHAT_IDS", "").split(",")
+    if value.strip().lstrip("-").isdigit()
+] or ADMIN_CHAT_IDS
