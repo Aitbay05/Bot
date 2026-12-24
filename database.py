@@ -10,7 +10,6 @@ from __future__ import annotations
 import json
 import logging
 import uuid
-from datetime import datetime
 from typing import Any, Dict, List, Optional
 
 import aiosqlite
@@ -122,6 +121,13 @@ async def init_db() -> None:
         )
         await db.execute(_CREATE_SHEET_STATE_SQL)
         await db.execute(_CREATE_ADJUSTMENTS_SQL)
+        # Қолмен қосылған (нөмірсіз) +1-дердің реті: қай заказдан кейін қосылды.
+        await db.execute(
+            """CREATE TABLE IF NOT EXISTS manual_adds (
+                   id INTEGER PRIMARY KEY AUTOINCREMENT,
+                   employee_key TEXT NOT NULL,
+                   after_rowid INTEGER NOT NULL)"""
+        )
         await db.commit()
     logger.info("SQLite дерекқоры дайын және миграцияланды: %s", DATABASE_PATH)
 
@@ -285,6 +291,7 @@ async def apply_sheet_count_change(
     manual_change = False
     previous_count = sheet_count
     baseline_delta = 0
+    manual_removed = 0
 
     async with aiosqlite.connect(DATABASE_PATH) as db:
         db.row_factory = aiosqlite.Row
@@ -327,28 +334,47 @@ async def apply_sheet_count_change(
             manual_change = True
             if sheet_count < previous_count:
                 decrease = previous_count - sheet_count
-                # Latest accepted orders are cancelled first.
-                employee_active.sort(
-                    key=lambda row: (datetime.strptime(row["created_at"], "%d.%m.%Y %H:%M"), row["_rowid"]),
-                    reverse=True,
+                # Ең соңғы қосылғаны бірінші алынады: заказ да, нөмірсіз +1 де.
+                cursor = await db.execute(
+                    "SELECT id, after_rowid FROM manual_adds WHERE employee_key = ?", (key,)
                 )
-                to_cancel = employee_active[:decrease]
-                for order in to_cancel:
+                entries = [((row["_rowid"], 0, 0), row) for row in employee_active]
+                entries += [
+                    ((row["after_rowid"], 1, row["id"]), row["id"])
+                    for row in await cursor.fetchall()
+                ]
+                entries.sort(key=lambda entry: entry[0], reverse=True)
+
+                to_cancel = []
+                for (_, is_manual, _), item in entries[:decrease]:
+                    if is_manual:
+                        await db.execute("DELETE FROM manual_adds WHERE id = ?", (item,))
+                        manual_removed += 1
+                        continue
                     # Заказ базадан толық өшіріледі, сондықтан қайта жіберуге болады.
                     for table in ("orders", "pending_orders"):
                         await db.execute(
                             f"DELETE FROM {table} WHERE order_number = ?",
-                            (order["order_number"],),
+                            (item["order_number"],),
                         )
-                    cancelled.append(order)
+                    to_cancel.append(item)
+                    cancelled.append(item)
+                baseline -= min(baseline, manual_removed)
                 remaining = decrease - len(to_cancel)
-                baseline_delta = -min(baseline, remaining)
-                baseline += baseline_delta
+                remaining -= manual_removed
+                untracked = min(baseline, remaining)
+                baseline -= untracked
+                baseline_delta = -(manual_removed + untracked)
             else:
                 # An increase cannot safely invent order numbers; keep it as an
                 # explicit historical/manual baseline adjustment instead.
                 baseline_delta = sheet_count - previous_count
                 baseline += baseline_delta
+                last_rowid = max((row["_rowid"] for row in employee_active), default=0)
+                await db.executemany(
+                    "INSERT INTO manual_adds (employee_key, after_rowid) VALUES (?, ?)",
+                    [(key, last_rowid)] * baseline_delta,
+                )
 
         active_after = len(employee_active) - len(cancelled)
         expected_count = max(0, baseline + active_after)
@@ -395,6 +421,7 @@ async def apply_sheet_count_change(
         "count": expected_count,
         "cancelled_orders": cancelled,
         "previous_count": previous_count,
+        "manual_removed": manual_removed,
         "initialized": False,
         "changed": manual_change,
     }

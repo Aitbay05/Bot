@@ -333,6 +333,7 @@ async def sync_sheet_changes() -> List[dict]:
                         "previous_count": result.get("previous_count"),
                         "count": final_count,
                         "cancelled_orders": cancelled,
+                        "manual_removed": result.get("manual_removed", 0),
                     }
                 )
 

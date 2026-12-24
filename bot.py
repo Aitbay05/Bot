@@ -70,11 +70,16 @@ async def _sync_sheet_once(application: Application) -> None:
             cancelled = item.get("cancelled_orders") or []
             order_numbers = [str(order.get("order_number", "")) for order in cancelled]
             order_numbers = [number for number in order_numbers if number]
+            manual = item.get("manual_removed", 0)
             if not order_numbers:
+                title = (
+                    f"↩️ Қолмен қосылған {manual} нөмірсіз көмек алынды, заказдар өшірілген жоқ"
+                    if manual
+                    else "⚠️ Google Sheets-те сан азайды, бірақ базадан өшіретін заказ табылмады"
+                )
                 await monitoring.notify_admins(
                     application.bot,
-                    "⚠️ Google Sheets-те сан азайды, бірақ базадан өшіретін заказ табылмады\n\n"
-                    f"Қызметкер: {item.get('name', 'Белгісіз')}\n"
+                    f"{title}\n\nҚызметкер: {item.get('name', 'Белгісіз')}\n"
                     f"{item.get('previous_count')} → {item.get('count')}",
                     REPORT_CHAT_IDS,
                 )
@@ -87,6 +92,8 @@ async def _sync_sheet_once(application: Application) -> None:
                 f"Заказ №: {', '.join(order_numbers)}\n\n"
                 "Бұл заказдар SQLite базасынан өшірілді."
             )
+            if manual:
+                message += f"\nНөмірсіз (қолмен қосылған) алынғаны: {manual}"
             await monitoring.notify_admins(application.bot, message, REPORT_CHAT_IDS)
     except Exception:
         # Google API/желідегі уақытша ақау боттың Telegram update өңдеуін тоқтатпауы керек.
