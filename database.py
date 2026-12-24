@@ -394,6 +394,7 @@ async def apply_sheet_count_change(
         "name": employee_name,
         "count": expected_count,
         "cancelled_orders": cancelled,
+        "previous_count": previous_count,
         "initialized": False,
         "changed": manual_change,
     }

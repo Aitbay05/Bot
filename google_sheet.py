@@ -322,8 +322,11 @@ async def sync_sheet_changes() -> List[dict]:
                     )
 
             cancelled = result.get("cancelled_orders") or []
+            previous = result.get("previous_count")
             if cancelled:
                 _ledger_dirty = True
+            # Азайтылса, өшіретін заказ табылмаса да админге хабарлаймыз.
+            if cancelled or (previous is not None and int(sheet_count) < previous):
                 adjustments.append(
                     {
                         "name": name,

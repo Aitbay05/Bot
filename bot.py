@@ -71,6 +71,12 @@ async def _sync_sheet_once(application: Application) -> None:
             order_numbers = [str(order.get("order_number", "")) for order in cancelled]
             order_numbers = [number for number in order_numbers if number]
             if not order_numbers:
+                await monitoring.notify_admins(
+                    application.bot,
+                    "⚠️ Google Sheets-те сан азайды, бірақ базадан өшіретін заказ табылмады\n\n"
+                    f"Қызметкер: {item.get('name', 'Белгісіз')}\n"
+                    f"{item.get('previous_count')} → {item.get('count')}",
+                )
                 continue
 
             message = (
@@ -448,6 +454,9 @@ async def handle_screenshot(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         await message.reply_text("⚠️ Номер заказа не распознан. Отправьте ещё раз.")
         return
 
+    # Sheets-тегі қолмен азайтуды дубликат тексеруден БҰРЫН қабылдаймыз.
+    await _sync_sheet_once(context.application)
+
     try:
         already_registered = await database.order_exists(order_number)
         already_pending = await database.pending_order_exists(order_number)
@@ -533,7 +542,6 @@ async def handle_screenshot(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     # order_number, поэтому если он выполнен первым, любой повтор для того
     # же заказа гарантированно отклоняется ДО того, как Sheets будет
     # тронута повторно.
-    await _sync_sheet_once(context.application)
     try:
         await database.save_order(order_number, employee_name, format_timestamp())
     except DuplicateOrderError:
